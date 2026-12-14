@@ -2,10 +2,12 @@ export const MODULE_ID = "scene-stations";
 
 let stationContainer = null;
 let stationSprite = null;
-let isTransitioning = false;
 let activeRafId = null;
 let activeTransitionSound = null;
 let soundSessionId = 0;
+
+const transitionOffscreenIds = new Set();
+const transitionVisibleIds = new Set();
 
 /**
  * Legge la configurazione dai flag della scena.
@@ -29,13 +31,38 @@ export function shouldScrollWithBg(doc) {
 }
 
 /**
+ * Ricostruisce gli edge della scena usando l'API v14 (senza warning di deprecazione).
+ */
+function refreshSceneEdges(scene) {
+  if (typeof scene?.initializeEdges === "function") {
+    scene.initializeEdges();
+  } else {
+    canvas.edges?.refresh();
+  }
+}
+
+/**
  * Nasconde completamente dal canvas (anche per il GM) Token, Luci e Muri fuori stazione.
  */
 export function applyOffscreenVisibility(placeable) {
   if (!placeable?.document) return;
-  const offscreen = Boolean(placeable.document.getFlag(MODULE_ID, "isOffscreen"));
+  const id = placeable.document.id;
+
+  let offscreen;
+  if (transitionOffscreenIds.has(id)) {
+    offscreen = true;
+  } else if (transitionVisibleIds.has(id)) {
+    offscreen = false;
+  } else {
+    offscreen = Boolean(placeable.document.getFlag(MODULE_ID, "isOffscreen"));
+  }
+
   placeable.visible = !offscreen;
-  if (placeable.mesh) placeable.mesh.visible = !offscreen;
+  placeable.renderable = !offscreen;
+  if (placeable.mesh) {
+    placeable.mesh.visible = !offscreen;
+    placeable.mesh.renderable = !offscreen;
+  }
 }
 
 /**
@@ -129,22 +156,18 @@ function getTargetPosition(metrics, direction, index) {
 
   switch (direction) {
     case "bottom-to-top": {
-      // Stazione 0 = primi N tile in basso; avanzando scorre verso l'alto della mappa
       const offset = Math.max(0, maxOffsetY - index * windowH);
       return { x, y: y - offset };
     }
     case "top-to-bottom": {
-      // Stazione 0 = primi N tile in alto; avanzando scorre verso il basso
       const offset = Math.min(maxOffsetY, index * windowH);
       return { x, y: y - offset };
     }
     case "left-to-right": {
-      // Stazione 0 = primi N tile a sinistra; avanzando scorre verso destra
       const offset = Math.min(maxOffsetX, index * windowW);
       return { x: x - offset, y };
     }
     case "right-to-left": {
-      // Stazione 0 = primi N tile a destra; avanzando scorre verso sinistra
       const offset = Math.max(0, maxOffsetX - index * windowW);
       return { x: x - offset, y };
     }
@@ -162,6 +185,8 @@ export function teardownStationLayer() {
     activeRafId = null;
   }
   stopTransitionSound();
+  transitionOffscreenIds.clear();
+  transitionVisibleIds.clear();
 
   if (stationContainer) {
     canvas.primary?.removeChild(stationContainer);
@@ -255,30 +280,56 @@ export function animateToStation(scene, targetIndex) {
     return Promise.resolve();
   }
 
-  // 1. Token visibili che scorrono
+  const gridSize = scene.grid.size || 100;
+  const rect = canvas.dimensions.sceneRect;
+  const isInside = (px, py) =>
+    px >= rect.x && px <= rect.x + rect.width &&
+    py >= rect.y && py <= rect.y + rect.height;
+
+  transitionOffscreenIds.clear();
+  transitionVisibleIds.clear();
+
+  // 1. Token che scorrono (sia in uscita che in entrata)
   const scrollingTokens = canvas.tokens.placeables
-    .filter((t) => !t.document.hidden && shouldScrollWithBg(t.document) && t.mesh)
-    .map((t) => ({
-      mesh: t.mesh,
-      startX: t.mesh.x,
-      startY: t.mesh.y
-    }));
+    .filter((t) => shouldScrollWithBg(t.document) && t.mesh)
+    .map((t) => {
+      const src = t.document._source ?? t.document;
+      const wasOffscreen = Boolean(t.document.getFlag(MODULE_ID, "isOffscreen"));
+      const basePos = wasOffscreen
+        ? (t.document.getFlag(MODULE_ID, "virtualPos") ?? { x: src.x, y: src.y })
+        : { x: src.x, y: src.y };
+      const savedPerception = wasOffscreen ? t.document.getFlag(MODULE_ID, "savedTokenPerception") : null;
+      const halfW = (t.document.width * gridSize) / 2;
+      const halfH = (t.document.height * gridSize) / 2;
+
+      return {
+        placeable: t,
+        doc: t.document,
+        mesh: t.mesh,
+        activeSightEnabled: savedPerception ? savedPerception.sightEnabled : (src.sight?.enabled ?? false),
+        activeLightDim: savedPerception ? savedPerception.lightDim : (src.light?.dim ?? 0),
+        activeLightBright: savedPerception ? savedPerception.lightBright : (src.light?.bright ?? 0),
+        startX: basePos.x,
+        startY: basePos.y,
+        halfW,
+        halfH,
+        gmHidden: !wasOffscreen && Boolean(src.hidden)
+      };
+    });
 
   // 2. Luci che scorrono (sia in uscita che in entrata)
   const scrollingLights = canvas.lighting.placeables
     .filter((l) => shouldScrollWithBg(l.document))
     .map((l) => {
+      const src = l.document._source ?? l.document;
       const wasOffscreen = Boolean(l.document.getFlag(MODULE_ID, "isOffscreen"));
       const basePos = wasOffscreen
-        ? (l.document.getFlag(MODULE_ID, "virtualPos") ?? { x: l.document.x, y: l.document.y })
-        : { x: l.document.x, y: l.document.y };
+        ? (l.document.getFlag(MODULE_ID, "virtualPos") ?? { x: src.x, y: src.y })
+        : { x: src.x, y: src.y };
 
       return {
         placeable: l,
         doc: l.document,
-        origX: l.document.x,
-        origY: l.document.y,
-        origHidden: l.document.hidden,
         startX: basePos.x,
         startY: basePos.y
       };
@@ -288,36 +339,61 @@ export function animateToStation(scene, targetIndex) {
   const scrollingWalls = canvas.walls.placeables
     .filter((w) => shouldScrollWithBg(w.document))
     .map((w) => {
+      const src = w.document._source ?? w.document;
       const wasOffscreen = Boolean(w.document.getFlag(MODULE_ID, "isOffscreen"));
       const baseC = wasOffscreen
-        ? (w.document.getFlag(MODULE_ID, "virtualC") ?? w.document.c)
-        : w.document.c;
+        ? (w.document.getFlag(MODULE_ID, "virtualC") ?? src.c)
+        : src.c;
       const saved = wasOffscreen ? w.document.getFlag(MODULE_ID, "savedWallProps") : null;
 
       return {
         placeable: w,
         doc: w.document,
-        origC: [...w.document.c],
-        origProps: {
-          move: w.document.move,
-          sight: w.document.sight,
-          light: w.document.light,
-          sound: w.document.sound
-        },
         activeProps: saved ?? {
-          move: w.document.move,
-          sight: w.document.sight,
-          light: w.document.light,
-          sound: w.document.sound
+          move: src.move,
+          sight: src.sight,
+          light: src.light,
+          sound: src.sound
         },
         startC: [...baseC]
       };
     });
 
-  const rect = canvas.dimensions.sceneRect;
-  const isInside = (px, py) =>
-    px >= rect.x && px <= rect.x + rect.width &&
-    py >= rect.y && py <= rect.y + rect.height;
+  // Maschera PIXI per tagliare i token esattamente sul bordo della scena durante lo scorrimento
+  const tokenMask = new PIXI.Graphics();
+  tokenMask.beginFill(0xffffff);
+  tokenMask.drawRect(rect.x, rect.y, rect.width, rect.height);
+  tokenMask.endFill();
+  canvas.primary.addChild(tokenMask);
+
+  for (const st of scrollingTokens) {
+    if (!st.mesh.destroyed) {
+      st.placeable.position.set(st.startX, st.startY);
+      st.mesh.position.set(st.startX + st.halfW, st.startY + st.halfH);
+      st.mesh.mask = tokenMask;
+      st.placeable.mask = tokenMask;
+      if (!st.gmHidden) {
+        transitionVisibleIds.add(st.doc.id);
+        st.placeable.visible = true;
+        st.placeable.renderable = true;
+        st.mesh.visible = true;
+        st.mesh.renderable = true;
+      }
+    }
+  }
+
+  const cleanupMask = () => {
+    for (const st of scrollingTokens) {
+      if (!st.mesh.destroyed) {
+        st.mesh.mask = null;
+        st.placeable.mask = null;
+      }
+    }
+    if (!tokenMask.destroyed) {
+      canvas.primary.removeChild(tokenMask);
+      tokenMask.destroy();
+    }
+  };
 
   const startTime = performance.now();
   startTransitionSound(config.transitionSound);
@@ -327,6 +403,9 @@ export function animateToStation(scene, targetIndex) {
       if (!stationSprite || stationSprite.destroyed) {
         activeRafId = null;
         stopTransitionSound();
+        transitionOffscreenIds.clear();
+        transitionVisibleIds.clear();
+        cleanupMask();
         return resolve();
       }
 
@@ -337,130 +416,219 @@ export function animateToStation(scene, targetIndex) {
       const curDX = deltaX * ease;
       const curDY = deltaY * ease;
 
-      // Muove lo sfondo
-      stationSprite.position.set(startX + curDX, startY + curDY);
-
-      // Muove i token
-      for (const st of scrollingTokens) {
-        if (!st.mesh.destroyed) {
-          st.mesh.position.set(st.startX + curDX, st.startY + curDY);
-        }
-      }
-
-      // Muove le luci in memoria e aggiorna la sorgente luminosa
-      for (const sl of scrollingLights) {
-        const curX = sl.startX + curDX;
-        const curY = sl.startY + curDY;
-        const inside = isInside(curX, curY);
-
-        sl.doc.x = curX;
-        sl.doc.y = curY;
-        sl.doc.hidden = !inside;
-        sl.placeable.position.set(curX, curY);
-        sl.placeable.visible = inside;
-        sl.placeable.initializeLightSource();
-      }
-
-      // Muove i muri e aggiorna direttamente il loro Edge per spostare ombre e visione in tempo reale
-      for (const sw of scrollingWalls) {
-        const c = [
-          sw.startC[0] + curDX,
-          sw.startC[1] + curDY,
-          sw.startC[2] + curDX,
-          sw.startC[3] + curDY
-        ];
-        const midX = (c[0] + c[2]) / 2;
-        const midY = (c[1] + c[3]) / 2;
-        const inside = isInside(c[0], c[1]) || isInside(c[2], c[3]) || isInside(midX, midY);
-
-        const move = inside ? sw.activeProps.move : 0;
-        const sight = inside ? sw.activeProps.sight : 0;
-        const light = inside ? sw.activeProps.light : 0;
-        const sound = inside ? sw.activeProps.sound : 0;
-
-        sw.doc.c = c;
-        sw.doc.move = move;
-        sw.doc.sight = sight;
-        sw.doc.light = light;
-        sw.doc.sound = sound;
-
-        // Aggiorna l'Edge in cache usato dal motore di visione/luci
-        if (sw.placeable.edge) {
-          sw.placeable.edge.a.set(c[0], c[1]);
-          sw.placeable.edge.b.set(c[2], c[3]);
-          sw.placeable.edge.move = move;
-          sw.placeable.edge.sight = sight;
-          sw.placeable.edge.light = light;
-          sw.placeable.edge.sound = sound;
-        }
-
-        sw.placeable.visible = inside;
-        sw.placeable.renderFlags?.set({ refreshLine: true });
-      }
-
-      // Ricostruisce gli edge e aggiorna ombre, visione e illuminazione
-      if (scrollingWalls.length) {
-        if (typeof canvas.edges?.initialize === "function") {
-          canvas.edges.initialize();
-        } else {
-          canvas.edges?.refresh();
-        }
-      }
-      if (scrollingLights.length || scrollingWalls.length) {
-        canvas.perception.update({
-          initializeLighting: true,
-          initializeVision: scrollingWalls.length > 0,
-          refreshLighting: true,
-          refreshVision: scrollingWalls.length > 0
-        });
-      }
-
       if (t < 1) {
+        // Muove lo sfondo
+        stationSprite.position.set(startX + curDX, startY + curDY);
+
+        // Muove i token e aggiorna le sorgenti (rimuovendole se fuori bordo)
+        for (const st of scrollingTokens) {
+          if (st.mesh.destroyed) continue;
+          const curX = st.startX + curDX;
+          const curY = st.startY + curDY;
+          const centerX = curX + st.halfW;
+          const centerY = curY + st.halfH;
+          const inside = isInside(centerX, centerY);
+
+          st.doc.x = curX;
+          st.doc.y = curY;
+          st.doc.hidden = st.gmHidden || !inside;
+          if (st.doc.sight) st.doc.sight.enabled = inside ? st.activeSightEnabled : false;
+          if (st.doc.light) {
+            st.doc.light.dim = inside ? st.activeLightDim : 0;
+            st.doc.light.bright = inside ? st.activeLightBright : 0;
+          }
+          st.placeable.position.set(curX, curY);
+          st.mesh.position.set(centerX, centerY);
+          st.placeable.initializeSources?.({ deleted: !inside });
+        }
+
+        // Muove le luci e aggiorna la sorgente luminosa (rimuovendola se fuori bordo)
+        for (const sl of scrollingLights) {
+          const curX = sl.startX + curDX;
+          const curY = sl.startY + curDY;
+          const inside = isInside(curX, curY);
+
+          sl.doc.x = curX;
+          sl.doc.y = curY;
+          sl.doc.hidden = !inside;
+          sl.placeable.position.set(curX, curY);
+          sl.placeable.visible = inside;
+          sl.placeable.renderable = inside;
+          sl.placeable.initializeLightSource({ deleted: !inside });
+        }
+
+        // Muove i muri e aggiorna l'Edge per ombre e visione in tempo reale
+        for (const sw of scrollingWalls) {
+          const c = [
+            sw.startC[0] + curDX,
+            sw.startC[1] + curDY,
+            sw.startC[2] + curDX,
+            sw.startC[3] + curDY
+          ];
+          const midX = (c[0] + c[2]) / 2;
+          const midY = (c[1] + c[3]) / 2;
+          const inside = isInside(c[0], c[1]) || isInside(c[2], c[3]) || isInside(midX, midY);
+
+          const move = inside ? sw.activeProps.move : 0;
+          const sight = inside ? sw.activeProps.sight : 0;
+          const light = inside ? sw.activeProps.light : 0;
+          const sound = inside ? sw.activeProps.sound : 0;
+
+          sw.doc.c = c;
+          sw.doc.move = move;
+          sw.doc.sight = sight;
+          sw.doc.light = light;
+          sw.doc.sound = sound;
+
+          if (sw.placeable.edge) {
+            sw.placeable.edge.a.set(c[0], c[1]);
+            sw.placeable.edge.b.set(c[2], c[3]);
+            sw.placeable.edge.move = move;
+            sw.placeable.edge.sight = sight;
+            sw.placeable.edge.light = light;
+            sw.placeable.edge.sound = sound;
+          }
+
+          sw.placeable.visible = inside;
+          sw.placeable.renderable = inside;
+          sw.placeable.renderFlags?.set({ refreshLine: true });
+        }
+
+        if (scrollingWalls.length) {
+          refreshSceneEdges(scene);
+        }
+        if (scrollingLights.length || scrollingWalls.length || scrollingTokens.length) {
+          canvas.perception.update({
+            initializeLighting: true,
+            initializeVision: scrollingWalls.length > 0 || scrollingTokens.length > 0,
+            refreshLighting: true,
+            refreshVision: scrollingWalls.length > 0 || scrollingTokens.length > 0
+          });
+        }
+
         activeRafId = requestAnimationFrame(step);
       } else {
         stationSprite.position.set(targetPos.x, targetPos.y);
         activeRafId = null;
         stopTransitionSound();
 
-        // Ripristina i valori in memoria prima del commit definitivo
+        // Blocca subito lo stato finale PRIMA del salvataggio su DB (nessun rollback a orig -> nessun flash)
         for (const st of scrollingTokens) {
-          if (!st.mesh.destroyed) st.mesh.position.set(st.startX, st.startY);
+          const finalX = st.startX + deltaX;
+          const finalY = st.startY + deltaY;
+          const nextInside = isInside(finalX + st.halfW, finalY + st.halfH);
+
+          transitionVisibleIds.delete(st.doc.id);
+          if (!nextInside) {
+            transitionOffscreenIds.add(st.doc.id);
+            if (st.placeable.controlled) st.placeable.release();
+            st.doc.hidden = true;
+            if (st.doc.sight) st.doc.sight.enabled = false;
+            if (st.doc.light) {
+              st.doc.light.dim = 0;
+              st.doc.light.bright = 0;
+            }
+            st.placeable.initializeSources?.({ deleted: true });
+            if (!st.mesh.destroyed) {
+              st.placeable.visible = false;
+              st.placeable.renderable = false;
+              st.mesh.visible = false;
+              st.mesh.renderable = false;
+            }
+          } else {
+            transitionOffscreenIds.delete(st.doc.id);
+            if (!st.mesh.destroyed) {
+              st.placeable.position.set(finalX, finalY);
+              st.mesh.position.set(finalX + st.halfW, finalY + st.halfH);
+            }
+          }
         }
+
         for (const sl of scrollingLights) {
-          sl.doc.x = sl.origX;
-          sl.doc.y = sl.origY;
-          sl.doc.hidden = sl.origHidden;
-          sl.placeable.position.set(sl.origX, sl.origY);
+          const finalX = sl.startX + deltaX;
+          const finalY = sl.startY + deltaY;
+          const nextInside = isInside(finalX, finalY);
+
+          if (!nextInside) {
+            transitionOffscreenIds.add(sl.doc.id);
+            sl.doc.hidden = true;
+            sl.placeable.visible = false;
+            sl.placeable.renderable = false;
+            sl.placeable.initializeLightSource({ deleted: true });
+          } else {
+            transitionOffscreenIds.delete(sl.doc.id);
+          }
         }
+
         for (const sw of scrollingWalls) {
-          sw.doc.c = sw.origC;
-          sw.doc.move = sw.origProps.move;
-          sw.doc.sight = sw.origProps.sight;
-          sw.doc.light = sw.origProps.light;
-          sw.doc.sound = sw.origProps.sound;
+          const finalC = [
+            sw.startC[0] + deltaX,
+            sw.startC[1] + deltaY,
+            sw.startC[2] + deltaX,
+            sw.startC[3] + deltaY
+          ];
+          const midX = (finalC[0] + finalC[2]) / 2;
+          const midY = (finalC[1] + finalC[3]) / 2;
+          const nextInside =
+            isInside(finalC[0], finalC[1]) ||
+            isInside(finalC[2], finalC[3]) ||
+            isInside(midX, midY);
+
+          if (!nextInside) {
+            transitionOffscreenIds.add(sw.doc.id);
+            sw.doc.move = 0;
+            sw.doc.sight = 0;
+            sw.doc.light = 0;
+            sw.doc.sound = 0;
+            sw.placeable.visible = false;
+            sw.placeable.renderable = false;
+          } else {
+            transitionOffscreenIds.delete(sw.doc.id);
+          }
         }
 
         await commitScrollingPlaceables(scene, deltaX, deltaY);
 
-        // Forza il riallineamento di hitArea, quadtree e controlli per Token, Luci e Muri
         for (const token of canvas.tokens?.placeables ?? []) {
-          token.renderFlags?.set({ refreshPosition: true, refreshVisibility: true });
+          const offscreen =
+            transitionOffscreenIds.has(token.document.id) ||
+            Boolean(token.document.getFlag(MODULE_ID, "isOffscreen"));
+          if (offscreen) {
+            token.initializeSources?.({ deleted: true });
+            applyOffscreenVisibility(token);
+          } else {
+            token.initializeSources?.();
+            token.renderFlags?.set({ refreshPosition: true, refreshVisibility: true });
+          }
         }
+
         if (scrollingLights.length) {
           const wasActive = canvas.lighting.active;
           await canvas.lighting.draw();
           if (wasActive) canvas.lighting.activate();
+          for (const light of canvas.lighting?.placeables ?? []) {
+            const offscreen =
+              transitionOffscreenIds.has(light.document.id) ||
+              Boolean(light.document.getFlag(MODULE_ID, "isOffscreen"));
+            if (offscreen) {
+              light.initializeLightSource({ deleted: true });
+              applyOffscreenVisibility(light);
+            }
+          }
         }
+
         for (const wall of canvas.walls?.placeables ?? []) {
-          wall.renderFlags?.set({ refreshLine: true, refreshState: true });
+          const offscreen =
+            transitionOffscreenIds.has(wall.document.id) ||
+            Boolean(wall.document.getFlag(MODULE_ID, "isOffscreen"));
+          if (offscreen) {
+            applyOffscreenVisibility(wall);
+          } else {
+            wall.renderFlags?.set({ refreshLine: true, refreshState: true });
+          }
         }
 
-        if (typeof canvas.edges?.initialize === "function") {
-          canvas.edges.initialize();
-        } else {
-          canvas.edges?.refresh();
-        }
-
+        refreshSceneEdges(scene);
         canvas.perception.update({
           initializeLighting: true,
           initializeVision: true,
@@ -468,7 +636,21 @@ export function animateToStation(scene, targetIndex) {
           refreshVision: true
         });
         syncAllOffscreenVisibility();
-        resolve();
+
+        const finalize = () => {
+          transitionOffscreenIds.clear();
+          transitionVisibleIds.clear();
+          syncAllOffscreenVisibility();
+          cleanupMask();
+          resolve();
+        };
+
+        if (game.user.isGM) {
+          requestAnimationFrame(finalize);
+        } else {
+          // Attende che arrivi il pacchetto di aggiornamento dal GM sui client giocatori
+          setTimeout(finalize, 250);
+        }
       }
     };
 
@@ -488,10 +670,7 @@ function getLevelBackgroundSrc(scene) {
 }
 
 /**
- * Aggiorna posizioni e visibilità di Token, Muri e Luci marcati con scrollWithBg (solo GM).
- */
-/**
- * Aggiorna posizioni virtuali e visibilità di Token, Muri e Luci (solo GM).
+ * Aggiorna posizioni virtuali e visibilità di Token, Muri e Luci leggendo da _source (solo GM).
  */
 async function commitScrollingPlaceables(scene, deltaX, deltaY) {
   if (!game.user.isGM) return;
@@ -507,10 +686,11 @@ async function commitScrollingPlaceables(scene, deltaX, deltaY) {
   for (const token of scene.tokens) {
     if (!shouldScrollWithBg(token)) continue;
 
+    const src = token._source ?? token;
     const wasOffscreen = Boolean(token.getFlag(MODULE_ID, "isOffscreen"));
     const basePos = wasOffscreen
-      ? (token.getFlag(MODULE_ID, "virtualPos") ?? { x: token.x, y: token.y })
-      : { x: token.x, y: token.y };
+      ? (token.getFlag(MODULE_ID, "virtualPos") ?? { x: src.x, y: src.y })
+      : { x: src.x, y: src.y };
 
     const nextX = Math.round(basePos.x + deltaX);
     const nextY = Math.round(basePos.y + deltaY);
@@ -528,8 +708,26 @@ async function commitScrollingPlaceables(scene, deltaX, deltaY) {
       update.x = nextX;
       update.y = nextY;
       update.hidden = false;
+      if (wasOffscreen) {
+        const saved = token.getFlag(MODULE_ID, "savedTokenPerception");
+        if (saved) {
+          update["sight.enabled"] = saved.sightEnabled;
+          update["light.dim"] = saved.lightDim;
+          update["light.bright"] = saved.lightBright;
+        }
+      }
     } else {
+      if (!wasOffscreen) {
+        update[`flags.${MODULE_ID}.savedTokenPerception`] = {
+          sightEnabled: src.sight?.enabled ?? false,
+          lightDim: src.light?.dim ?? 0,
+          lightBright: src.light?.bright ?? 0
+        };
+      }
       update.hidden = true;
+      update["sight.enabled"] = false;
+      update["light.dim"] = 0;
+      update["light.bright"] = 0;
     }
 
     tokenUpdates.push(update);
@@ -540,10 +738,11 @@ async function commitScrollingPlaceables(scene, deltaX, deltaY) {
   for (const light of scene.lights) {
     if (!shouldScrollWithBg(light)) continue;
 
+    const src = light._source ?? light;
     const wasOffscreen = Boolean(light.getFlag(MODULE_ID, "isOffscreen"));
     const basePos = wasOffscreen
-      ? (light.getFlag(MODULE_ID, "virtualPos") ?? { x: light.x, y: light.y })
-      : { x: light.x, y: light.y };
+      ? (light.getFlag(MODULE_ID, "virtualPos") ?? { x: src.x, y: src.y })
+      : { x: src.x, y: src.y };
 
     const nextX = Math.round(basePos.x + deltaX);
     const nextY = Math.round(basePos.y + deltaY);
@@ -571,10 +770,11 @@ async function commitScrollingPlaceables(scene, deltaX, deltaY) {
   for (const wall of scene.walls) {
     if (!shouldScrollWithBg(wall)) continue;
 
+    const src = wall._source ?? wall;
     const wasOffscreen = Boolean(wall.getFlag(MODULE_ID, "isOffscreen"));
     const baseC = wasOffscreen
-      ? (wall.getFlag(MODULE_ID, "virtualC") ?? wall.c)
-      : wall.c;
+      ? (wall.getFlag(MODULE_ID, "virtualC") ?? src.c)
+      : src.c;
 
     const nextC = [
       Math.round(baseC[0] + deltaX),
@@ -607,13 +807,12 @@ async function commitScrollingPlaceables(scene, deltaX, deltaY) {
     } else {
       if (!wasOffscreen) {
         update[`flags.${MODULE_ID}.savedWallProps`] = {
-          move: wall.move,
-          sight: wall.sight,
-          light: wall.light,
-          sound: wall.sound
+          move: src.move,
+          sight: src.sight,
+          light: src.light,
+          sound: src.sound
         };
       }
-      // Disattiva collisioni e blocchi visione finché il muro è fuori scena
       update.move = 0;
       update.sight = 0;
       update.light = 0;
